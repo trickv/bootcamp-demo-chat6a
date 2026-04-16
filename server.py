@@ -11,6 +11,7 @@ MAX_MESSAGES = 1000
 history: deque = deque(maxlen=MAX_MESSAGES)
 clients: set[WebSocket] = set()
 standups: dict[str, dict] = {}  # name -> {yesterday, today, blockers, ts}
+parking_lot: list[dict] = []  # [{name, text, ts}, ...]
 lock = asyncio.Lock()
 
 
@@ -110,6 +111,41 @@ async def ws_endpoint(ws: WebSocket):
                     "type": "summary2",
                     "requested_by": name,
                     "reports": snapshot,
+                    "ts": datetime.utcnow().isoformat() + "Z",
+                }
+                async with lock:
+                    history.append(evt)
+                await broadcast(evt)
+            elif msg.get("type") == "park":
+                if not name:
+                    continue
+                text = (msg.get("text") or "").strip()[:1000]
+                if not text:
+                    continue
+                entry = {
+                    "name": name,
+                    "text": text,
+                    "ts": datetime.utcnow().isoformat() + "Z",
+                }
+                async with lock:
+                    parking_lot.append(entry)
+                evt = {
+                    "type": "park",
+                    "entry": entry,
+                    "ts": entry["ts"],
+                }
+                async with lock:
+                    history.append(evt)
+                await broadcast(evt)
+            elif msg.get("type") == "parkinglot":
+                if not name:
+                    continue
+                async with lock:
+                    snapshot = list(parking_lot)
+                evt = {
+                    "type": "parkinglot",
+                    "requested_by": name,
+                    "items": snapshot,
                     "ts": datetime.utcnow().isoformat() + "Z",
                 }
                 async with lock:
@@ -356,9 +392,9 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     <div class="messages hidden" id="messages"></div>
-    <div class="hint hidden" id="hint">Tip: type <b>/standup</b> to post your update, or <b>/summary</b> to see everyone's latest.</div>
+    <div class="hint hidden" id="hint">Tip: <b>/standup</b> post update · <b>/summary</b> see standups · <b>/park &lt;topic&gt;</b> save to parking lot · <b>/parkinglot</b> view it</div>
     <form class="composer hidden" id="composer">
-      <input type="text" id="msgInput" placeholder="Type a message, or /standup, /summary…" maxlength="2000" autocomplete="off" />
+      <input type="text" id="msgInput" placeholder="Message, /standup, /summary, /park, /parkinglot…" maxlength="2000" autocomplete="off" />
       <button type="submit">Send</button>
     </form>
   </div>
@@ -471,6 +507,34 @@ INDEX_HTML = r"""<!doctype html>
     return div;
   }
 
+  function renderPark(msg) {
+    const e = msg.entry || {};
+    const div = document.createElement('div');
+    div.className = 'summary';
+    div.innerHTML = `<div class="head">&#x1f17f;&#xfe0f; <span class="who">${escapeHtml(e.name)}</span> parked an item · ${fmtTime(e.ts)}</div>
+      <div class="line">${escapeHtml(e.text)}</div>`;
+    return div;
+  }
+
+  function renderParkingLot(msg) {
+    const div = document.createElement('div');
+    div.className = 'summary';
+    const head = `<div class="head">&#x1f17f;&#xfe0f; Parking lot · requested by <b>${escapeHtml(msg.requested_by)}</b> · ${fmtTime(msg.ts)}</div>`;
+    const items = msg.items || [];
+    if (!items.length) {
+      div.innerHTML = head + `<div class="empty">Parking lot is empty.</div>`;
+      return div;
+    }
+    const entries = items.map((it, i) => `<div class="entry">
+      <span style="color:var(--muted);font-size:12px;">${i+1}.</span>
+      <span class="who">${escapeHtml(it.name)}</span>
+      <span class="when">${fmtTime(it.ts)}</span>
+      <div class="line">${escapeHtml(it.text)}</div>
+    </div>`).join('');
+    div.innerHTML = head + entries;
+    return div;
+  }
+
   function render(msg) {
     let div;
     if (msg.type === 'system') {
@@ -483,6 +547,10 @@ INDEX_HTML = r"""<!doctype html>
       div = renderSummary(msg);
     } else if (msg.type === 'summary2') {
       div = renderSummary2(msg);
+    } else if (msg.type === 'park') {
+      div = renderPark(msg);
+    } else if (msg.type === 'parkinglot') {
+      div = renderParkingLot(msg);
     } else {
       div = document.createElement('div');
       div.className = 'msg' + (msg.name === myName ? ' mine' : '');
@@ -563,6 +631,17 @@ INDEX_HTML = r"""<!doctype html>
     }
     if (cmd === '/summary2') {
       ws.send(JSON.stringify({ type: 'summary2' }));
+      msgInput.value = '';
+      return;
+    }
+    if (cmd.startsWith('/park ')) {
+      const parkText = text.slice(6).trim();
+      if (parkText) ws.send(JSON.stringify({ type: 'park', text: parkText }));
+      msgInput.value = '';
+      return;
+    }
+    if (cmd === '/parkinglot') {
+      ws.send(JSON.stringify({ type: 'parkinglot' }));
       msgInput.value = '';
       return;
     }
